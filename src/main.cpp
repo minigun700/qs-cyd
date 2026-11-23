@@ -219,8 +219,8 @@ volatile int selIdx = -1;
 #define DEG_MAX_X10 1000 // องศา 0-100
 #define PLS_MIN 0        // เวลาหน่วง 0-200 ms
 #define PLS_MAX 200
-#define SENS_MIN 0       // ความไวเซนเซอร์ 0-100%
-#define SENS_MAX 100
+#define VREF_MIN_MV 0    // แรงดันอ้างอิง Vref 0.00-3.30 V (ส่งผ่าน Modbus เป็น mV: 0-3300)
+#define VREF_MAX_MV 3300
 #define OP_TIMEOUT_MS 3000
 #define RPM_RETRY_MS 1000 // ไม่มี rpm เข้ามานานเกินนี้ ส่งคำขอใหม่
 #define BLE_CHUNK 20      // ส่งทีละ 20 ไบต์ ให้เข้ากับโมดูล BLE-UART ทั่วไป
@@ -233,7 +233,7 @@ static uint32_t lastRpmReqMs = 0;
 // ข้อมูลที่ callback แกะได้ (loop เป็นคนเอาไปใช้เมื่อ flag ขึ้น)
 static int rxDeg[BINS];
 static int rxPls[BINS];
-static int rxSens = 50;
+static int rxSens = 1650;
 volatile bool evDegRead = false;
 volatile bool evPlsRead = false;
 volatile bool evSensRead = false;
@@ -255,7 +255,7 @@ static Op op = OP_IDLE;
 static uint32_t opStartMs = 0;
 static int saveDeg[BINS];
 static int savePls[BINS];
-static int saveSens = 50;
+static int saveSens = 1650;
 
 volatile bool uiLoadReq = false;
 volatile bool uiSaveReq = false;
@@ -572,7 +572,15 @@ static void fillPlsUI()
 static void fillSensUI()
 {
     char t[12];
-    snprintf(t, sizeof(t), "%d", rxSens);
+    int v = rxSens;
+    if (v < VREF_MIN_MV)
+        v = VREF_MIN_MV;
+    if (v > VREF_MAX_MV)
+        v = VREF_MAX_MV;
+    if (v % 10 != 0)
+        snprintf(t, sizeof(t), "%d.%03d", v / 1000, v % 1000);
+    else
+        snprintf(t, sizeof(t), "%d.%02d", v / 1000, (v % 1000) / 10);
     lv_textarea_set_text(ta_sens, t);
 }
 
@@ -584,17 +592,17 @@ static bool collectSave()
     const char *ss = lv_textarea_get_text(ta_sens);
     if (ss[0] == 0)
     {
-        setMsg("Sens % is empty");
+        setMsg("Vref (V) is empty");
         return false;
     }
-    int s = atoi(ss);
-    if (s < SENS_MIN || s > SENS_MAX)
+    float vf = atof(ss);
+    int mv = (int)(vf * 1000.0f + 0.5f);
+    if (vf < 0.0f || mv < VREF_MIN_MV || mv > VREF_MAX_MV)
     {
-        snprintf(m, sizeof(m), "Sens: %d-%d%%", SENS_MIN, SENS_MAX);
-        setMsg(m);
+        setMsg("Vref: 0.00 - 3.30 V");
         return false;
     }
-    saveSens = s;
+    saveSens = mv;
 
     for (int i = 0; i < BINS; i++)
     {
@@ -680,9 +688,9 @@ void build_ui()
     lv_obj_align(label_msg, LV_ALIGN_TOP_MID, 0, 192);
     setMsg("Press SCAN BT", 0xAAAAAA);
 
-    // --- ช่องปรับความไวเซนเซอร์ (Sens %) ---
+    // --- ช่องปรับแรงดันอ้างอิงเซนเซอร์ Vref (V) ---
     lv_obj_t *lbl_sens = lv_label_create(left_panel);
-    lv_label_set_text(lbl_sens, "Sens (%)");
+    lv_label_set_text(lbl_sens, "Vref (V)");
     lv_obj_set_style_text_color(lbl_sens, lv_color_white(), 0);
     lv_obj_align(lbl_sens, LV_ALIGN_TOP_LEFT, 10, 232);
 
@@ -690,10 +698,10 @@ void build_ui()
     lv_obj_set_size(ta_sens, 95, 42);
     lv_obj_align(ta_sens, LV_ALIGN_TOP_RIGHT, -6, 218);
     lv_textarea_set_one_line(ta_sens, true);
-    lv_textarea_set_accepted_chars(ta_sens, "0123456789");
-    lv_textarea_set_max_length(ta_sens, 3);
-    lv_textarea_set_placeholder_text(ta_sens, "0-100");
-    lv_textarea_set_text(ta_sens, "50");
+    lv_textarea_set_accepted_chars(ta_sens, "0123456789.");
+    lv_textarea_set_max_length(ta_sens, 5);
+    lv_textarea_set_placeholder_text(ta_sens, "0-3.3");
+    lv_textarea_set_text(ta_sens, "1.65");
     lv_obj_set_style_text_color(ta_sens, lv_color_black(), 0);
     lv_obj_add_event_cb(ta_sens, ta_event_cb, LV_EVENT_ALL, NULL);
 
