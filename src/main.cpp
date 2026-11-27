@@ -214,8 +214,11 @@ volatile int selIdx = -1;
 #define MB_ID 0x01
 #define ADDR_RPM 0x2002
 #define ADDR_SENS 0x2004
+#define ADDR_RPM_BIN 0x3000
 #define ADDR_DEG 0x4000
 #define ADDR_PLS 0x5000
+#define RPM_BIN_MIN 0    // รอบในตารางจูน 0-13000 (ตรงกับ RPM_MAX ใน GD32)
+#define RPM_BIN_MAX 13000
 #define DEG_MAX_X10 1000 // องศา 0-100
 #define PLS_MIN 0        // เวลาหน่วง 0-200 ms
 #define PLS_MAX 200
@@ -231,12 +234,16 @@ volatile uint32_t lastRpmMs = 0;
 static uint32_t lastRpmReqMs = 0;
 
 // ข้อมูลที่ callback แกะได้ (loop เป็นคนเอาไปใช้เมื่อ flag ขึ้น)
+static int rxRpmBin[BINS] = {3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500,
+                             7000, 7500, 8000, 8500, 9000, 9500, 10000, 13000};
 static int rxDeg[BINS];
 static int rxPls[BINS];
 static int rxSens = 1650;
+volatile bool evRpmBinRead = false;
 volatile bool evDegRead = false;
 volatile bool evPlsRead = false;
 volatile bool evSensRead = false;
+volatile bool evRpmBinAck = false;
 volatile bool evDegAck = false;
 volatile bool evPlsAck = false;
 volatile bool evSensAck = false;
@@ -244,15 +251,18 @@ volatile bool evSensAck = false;
 enum Op
 {
     OP_IDLE,
+    OP_LOAD_RPM,
     OP_LOAD_DEG,
     OP_LOAD_PLS,
     OP_LOAD_SENS,
+    OP_SAVE_RPM,
     OP_SAVE_DEG,
     OP_SAVE_PLS,
     OP_SAVE_SENS
 };
 static Op op = OP_IDLE;
 static uint32_t opStartMs = 0;
+static int saveRpmBin[BINS];
 static int saveDeg[BINS];
 static int savePls[BINS];
 static int saveSens = 1650;
@@ -276,16 +286,22 @@ lv_obj_t *shift_dot;
 lv_obj_t *label_shift;
 lv_obj_t *label_status;
 lv_obj_t *label_msg;
+lv_obj_t *label_active_bin;
 lv_obj_t *btn_load;
 lv_obj_t *btn_save;
 lv_obj_t *btn_scan;
 lv_obj_t *dev_panel;
 lv_obj_t *dev_list;
 lv_obj_t *right_panel;
+lv_obj_t *row_bg[BINS];
+lv_obj_t *lbl_arrow[BINS];
+lv_obj_t *ta_rpm[BINS];
 lv_obj_t *ta_deg[BINS];
 lv_obj_t *ta_pls[BINS];
 lv_obj_t *ta_sens;
 lv_obj_t *kb;
+
+static int activeBin = -1; // แถวตารางจูนที่กำลังใช้งานตามรอบเครื่อง (-1 = ไม่มีรอบ/ไม่ได้เชื่อมต่อ)
 
 #define KB_HEIGHT 200
 
@@ -460,14 +476,16 @@ static void handleFrame(const char *s, size_t n)
             rxSens = ((int)b[5] << 8) | b[6];
             evSensRead = true;
         }
-        else if ((addr == ADDR_DEG || addr == ADDR_PLS) && bc == BINS * 2)
+        else if ((addr == ADDR_RPM_BIN || addr == ADDR_DEG || addr == ADDR_PLS) && bc == BINS * 2)
         {
-            int *dst = (addr == ADDR_DEG) ? rxDeg : rxPls;
+            int *dst = (addr == ADDR_RPM_BIN) ? rxRpmBin : (addr == ADDR_DEG) ? rxDeg : rxPls;
             for (int i = 0; i < BINS; i++)
             {
                 dst[i] = ((int)b[5 + i * 2] << 8) | b[6 + i * 2];
             }
-            if (addr == ADDR_DEG)
+            if (addr == ADDR_RPM_BIN)
+                evRpmBinRead = true;
+            else if (addr == ADDR_DEG)
                 evDegRead = true;
             else
                 evPlsRead = true;
@@ -477,7 +495,9 @@ static void handleFrame(const char *s, size_t n)
     { // id func addrH addrL qtyH qtyL lrc
         if (nb == 7 && b[4] == 0x00)
         {
-            if (addr == ADDR_DEG && b[5] == BINS)
+            if (addr == ADDR_RPM_BIN && b[5] == BINS)
+                evRpmBinAck = true;
+            else if (addr == ADDR_DEG && b[5] == BINS)
                 evDegAck = true;
             else if (addr == ADDR_PLS && b[5] == BINS)
                 evPlsAck = true;
@@ -501,6 +521,8 @@ static void setMsg(const char *s, uint32_t color = 0xFF5555)
     lv_label_set_text(label_msg, s);
     lv_obj_set_style_text_color(label_msg, lv_color_hex(color), 0);
 }
+
+static void refreshActiveBinSummary(int bin, bool shifting);
 
 static void ta_event_cb(lv_event_t *e)
 {
@@ -527,6 +549,7 @@ static void ta_event_cb(lv_event_t *e)
         lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_state(ta, LV_STATE_FOCUSED);
         lv_obj_set_height(right_panel, 470);
+        refreshActiveBinSummary(activeBin, currentShift != 0);
     }
 }
 
@@ -541,32 +564,136 @@ static void dev_item_cb(lv_event_t *e)
     uiSelectReq = true;
 }
 
-static void rpmLabel(int i, char *out, size_t sz)
+// เลือกแถวตารางจูนตามรอบเครื่อง (ตรรกะเดียวกับ tuneFind() ใน GD32 เป๊ะๆ โดยอ้างอิงจาก rxRpmBin[])
+static int findActiveBin(int rpm)
 {
-    if (i < BINS - 1)
-        snprintf(out, sz, "<=%d", 3000 + i * 500);
+    if (rpm <= 0)
+        return -1;
+    for (int i = 0; i + 1 < BINS; i++)
+    {
+        int mid = (rxRpmBin[i] + rxRpmBin[i + 1]) / 2;
+        if (rpm < mid)
+            return i;
+    }
+    return BINS - 1;
+}
+
+static void refreshActiveBinSummary(int bin, bool shifting)
+{
+    if (bin < 0 || bin >= BINS)
+    {
+        lv_label_set_text(label_active_bin, "USE: -");
+        lv_obj_set_style_text_color(label_active_bin, lv_color_hex(0x888888), 0);
+        return;
+    }
+
+    const char *sd = lv_textarea_get_text(ta_deg[bin]);
+    const char *sp = lv_textarea_get_text(ta_pls[bin]);
+
+    if (sd[0] && sp[0])
+        lv_label_set_text_fmt(label_active_bin, "USE %d: %s / %sms", rxRpmBin[bin], sd, sp);
     else
-        snprintf(out, sz, ">%d", 3000 + (BINS - 2) * 500);
+        lv_label_set_text_fmt(label_active_bin, "USE #%d (%d)", bin + 1, rxRpmBin[bin]);
+
+    lv_obj_set_style_text_color(label_active_bin, lv_color_hex(shifting ? 0xFFDD00 : 0x00FF66), 0);
+}
+
+static void setRowHighlight(int i, bool active, bool shifting)
+{
+    if (i < 0 || i >= BINS)
+        return;
+
+    if (active)
+    {
+        uint32_t bg = shifting ? 0x2B6B1E : 0x123B22;
+        uint32_t border = shifting ? 0xFFDD00 : 0x00FF66;
+        uint32_t cellBg = shifting ? 0xFFF8CC : 0xE6FFEE;
+
+        lv_obj_set_style_bg_color(row_bg[i], lv_color_hex(bg), 0);
+        lv_obj_set_style_bg_opa(row_bg[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(row_bg[i], 2, 0);
+        lv_obj_set_style_border_color(row_bg[i], lv_color_hex(border), 0);
+
+        lv_obj_clear_flag(lbl_arrow[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_text_color(lbl_arrow[i], lv_color_hex(0xFFDD00), 0);
+
+        lv_obj_set_style_bg_color(ta_rpm[i], lv_color_hex(cellBg), 0);
+        lv_obj_set_style_border_color(ta_rpm[i], lv_color_hex(border), 0);
+        lv_obj_set_style_border_width(ta_rpm[i], 2, 0);
+
+        lv_obj_set_style_bg_color(ta_deg[i], lv_color_hex(cellBg), 0);
+        lv_obj_set_style_border_color(ta_deg[i], lv_color_hex(border), 0);
+        lv_obj_set_style_border_width(ta_deg[i], 2, 0);
+
+        lv_obj_set_style_bg_color(ta_pls[i], lv_color_hex(cellBg), 0);
+        lv_obj_set_style_border_color(ta_pls[i], lv_color_hex(border), 0);
+        lv_obj_set_style_border_width(ta_pls[i], 2, 0);
+    }
+    else
+    {
+        lv_obj_set_style_bg_opa(row_bg[i], LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row_bg[i], 0, 0);
+
+        lv_obj_add_flag(lbl_arrow[i], LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_set_style_bg_color(ta_rpm[i], lv_color_white(), 0);
+        lv_obj_set_style_border_color(ta_rpm[i], lv_color_hex(0x666666), 0);
+        lv_obj_set_style_border_width(ta_rpm[i], 1, 0);
+
+        lv_obj_set_style_bg_color(ta_deg[i], lv_color_white(), 0);
+        lv_obj_set_style_border_color(ta_deg[i], lv_color_hex(0x666666), 0);
+        lv_obj_set_style_border_width(ta_deg[i], 1, 0);
+
+        lv_obj_set_style_bg_color(ta_pls[i], lv_color_white(), 0);
+        lv_obj_set_style_border_color(ta_pls[i], lv_color_hex(0x666666), 0);
+        lv_obj_set_style_border_width(ta_pls[i], 1, 0);
+    }
+}
+
+static void updateActiveBinUI(int newBin, bool shifting)
+{
+    if (activeBin != newBin)
+    {
+        if (activeBin >= 0 && activeBin < BINS)
+            setRowHighlight(activeBin, false, false);
+        activeBin = newBin;
+    }
+    if (activeBin >= 0 && activeBin < BINS)
+        setRowHighlight(activeBin, true, shifting);
+    refreshActiveBinSummary(activeBin, shifting);
+}
+
+static void fillRpmBinUI()
+{
+    char t[16];
+    for (int i = 0; i < BINS; i++)
+    {
+        snprintf(t, sizeof(t), "%d", rxRpmBin[i]);
+        lv_textarea_set_text(ta_rpm[i], t);
+    }
+    refreshActiveBinSummary(activeBin, currentShift != 0);
 }
 
 static void fillDegUI()
 {
-    char t[12];
+    char t[16];
     for (int i = 0; i < BINS; i++)
     {
         snprintf(t, sizeof(t), "%d.%d", rxDeg[i] / 10, rxDeg[i] % 10);
         lv_textarea_set_text(ta_deg[i], t);
     }
+    refreshActiveBinSummary(activeBin, currentShift != 0);
 }
 
 static void fillPlsUI()
 {
-    char t[12];
+    char t[16];
     for (int i = 0; i < BINS; i++)
     {
         snprintf(t, sizeof(t), "%d", rxPls[i]);
         lv_textarea_set_text(ta_pls[i], t);
     }
+    refreshActiveBinSummary(activeBin, currentShift != 0);
 }
 
 static void fillSensUI()
@@ -606,19 +733,33 @@ static bool collectSave()
 
     for (int i = 0; i < BINS; i++)
     {
+        const char *sr = lv_textarea_get_text(ta_rpm[i]);
         const char *sd = lv_textarea_get_text(ta_deg[i]);
         const char *sp = lv_textarea_get_text(ta_pls[i]);
 
-        if (sd[0] == 0 || sp[0] == 0)
+        if (sr[0] == 0 || sd[0] == 0 || sp[0] == 0)
         {
             snprintf(m, sizeof(m), "Row %d is empty", i + 1);
             setMsg(m);
             return false;
         }
 
+        int r = atoi(sr);
         int d = (int)(atof(sd) * 10.0f + 0.5f);
         int p = atoi(sp);
 
+        if (r < RPM_BIN_MIN || r > RPM_BIN_MAX)
+        {
+            snprintf(m, sizeof(m), "Row %d: RPM %d-%d", i + 1, RPM_BIN_MIN, RPM_BIN_MAX);
+            setMsg(m);
+            return false;
+        }
+        if (i > 0 && r < saveRpmBin[i - 1])
+        {
+            snprintf(m, sizeof(m), "Row %d: RPM < Row %d", i + 1, i);
+            setMsg(m);
+            return false;
+        }
         if (d < 0 || d > DEG_MAX_X10)
         {
             snprintf(m, sizeof(m), "Row %d: degree 0-100", i + 1);
@@ -632,6 +773,7 @@ static bool collectSave()
             return false;
         }
 
+        saveRpmBin[i] = r;
         saveDeg[i] = d;
         savePls[i] = p;
     }
@@ -705,6 +847,15 @@ void build_ui()
     lv_obj_set_style_text_color(ta_sens, lv_color_black(), 0);
     lv_obj_add_event_cb(ta_sens, ta_event_cb, LV_EVENT_ALL, NULL);
 
+    // --- แสดงแถวตารางจูนที่กำลังใช้งานอยู่ตามรอบเครื่อง ---
+    label_active_bin = lv_label_create(left_panel);
+    lv_obj_set_width(label_active_bin, 200);
+    lv_label_set_long_mode(label_active_bin, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(label_active_bin, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(label_active_bin, lv_color_hex(0x888888), 0);
+    lv_label_set_text(label_active_bin, "USE: -");
+    lv_obj_align(label_active_bin, LV_ALIGN_TOP_MID, 0, 265);
+
     btn_scan = lv_btn_create(left_panel);
     lv_obj_set_size(btn_scan, 190, 50);
     lv_obj_align(btn_scan, LV_ALIGN_BOTTOM_MID, 0, -118);
@@ -745,29 +896,53 @@ void build_ui()
 
         lv_obj_t *h1 = lv_label_create(right_panel);
         lv_label_set_text(h1, "RPM");
-        lv_obj_align(h1, LV_ALIGN_TOP_LEFT, x0 + 4, 4);
+        lv_obj_align(h1, LV_ALIGN_TOP_LEFT, x0 + 40, 4);
         lv_obj_t *h2 = lv_label_create(right_panel);
         lv_label_set_text(h2, "Degree");
-        lv_obj_align(h2, LV_ALIGN_TOP_LEFT, x0 + 90, 4);
+        lv_obj_align(h2, LV_ALIGN_TOP_LEFT, x0 + 122, 4);
         lv_obj_t *h3 = lv_label_create(right_panel);
         lv_label_set_text(h3, "ms");
-        lv_obj_align(h3, LV_ALIGN_TOP_LEFT, x0 + 200, 4);
+        lv_obj_align(h3, LV_ALIGN_TOP_LEFT, x0 + 218, 4);
     }
 
     for (int i = 0; i < BINS; i++)
     {
         int x0 = (i / 8) * 280;
         int y = 28 + (i % 8) * 52;
-        char t[12];
+        char t[16];
 
-        lv_obj_t *lbl = lv_label_create(right_panel);
-        rpmLabel(i, t, sizeof(t));
-        lv_label_set_text(lbl, t);
-        lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, x0 + 4, y + 14);
+        // แถบพื้นหลังไฮไลต์แถวที่กำลังใช้งาน (อยู่ชั้นล่างสุด ไม่บังการกดช่องกรอก)
+        row_bg[i] = lv_obj_create(right_panel);
+        lv_obj_remove_style_all(row_bg[i]);
+        lv_obj_set_size(row_bg[i], 272, 48);
+        lv_obj_align(row_bg[i], LV_ALIGN_TOP_LEFT, x0, y - 2);
+        lv_obj_set_style_radius(row_bg[i], 6, 0);
+        lv_obj_set_style_bg_opa(row_bg[i], LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(row_bg[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(row_bg[i], LV_OBJ_FLAG_SCROLLABLE);
+
+        // ลูกศรชี้แถวที่กำลังใช้งานอยู่
+        lbl_arrow[i] = lv_label_create(right_panel);
+        lv_label_set_text(lbl_arrow[i], LV_SYMBOL_PLAY);
+        lv_obj_set_style_text_color(lbl_arrow[i], lv_color_hex(0xFFDD00), 0);
+        lv_obj_align(lbl_arrow[i], LV_ALIGN_TOP_LEFT, x0 + 4, y + 14);
+        lv_obj_add_flag(lbl_arrow[i], LV_OBJ_FLAG_HIDDEN);
+
+        ta_rpm[i] = lv_textarea_create(right_panel);
+        lv_obj_set_size(ta_rpm[i], 82, 44);
+        lv_obj_align(ta_rpm[i], LV_ALIGN_TOP_LEFT, x0 + 18, y);
+        lv_textarea_set_one_line(ta_rpm[i], true);
+        lv_textarea_set_accepted_chars(ta_rpm[i], "0123456789");
+        lv_textarea_set_max_length(ta_rpm[i], 5);
+        lv_textarea_set_placeholder_text(ta_rpm[i], "RPM");
+        snprintf(t, sizeof(t), "%d", rxRpmBin[i]);
+        lv_textarea_set_text(ta_rpm[i], t);
+        lv_obj_set_style_text_color(ta_rpm[i], lv_color_black(), 0);
+        lv_obj_add_event_cb(ta_rpm[i], ta_event_cb, LV_EVENT_ALL, NULL);
 
         ta_deg[i] = lv_textarea_create(right_panel);
-        lv_obj_set_size(ta_deg[i], 100, 44);
-        lv_obj_align(ta_deg[i], LV_ALIGN_TOP_LEFT, x0 + 72, y);
+        lv_obj_set_size(ta_deg[i], 82, 44);
+        lv_obj_align(ta_deg[i], LV_ALIGN_TOP_LEFT, x0 + 105, y);
         lv_textarea_set_one_line(ta_deg[i], true);
         lv_textarea_set_accepted_chars(ta_deg[i], "0123456789.");
         lv_textarea_set_max_length(ta_deg[i], 5);
@@ -776,8 +951,8 @@ void build_ui()
         lv_obj_add_event_cb(ta_deg[i], ta_event_cb, LV_EVENT_ALL, NULL);
 
         ta_pls[i] = lv_textarea_create(right_panel);
-        lv_obj_set_size(ta_pls[i], 70, 44);
-        lv_obj_align(ta_pls[i], LV_ALIGN_TOP_LEFT, x0 + 180, y);
+        lv_obj_set_size(ta_pls[i], 74, 44);
+        lv_obj_align(ta_pls[i], LV_ALIGN_TOP_LEFT, x0 + 192, y);
         lv_textarea_set_one_line(ta_pls[i], true);
         lv_textarea_set_accepted_chars(ta_pls[i], "0123456789");
         lv_textarea_set_max_length(ta_pls[i], 3);
@@ -1200,7 +1375,7 @@ void loop()
         sendRpmReq();
     }
 
-    // ---- แสดง rpm และสถานะการกดเกียร์ (SHIFT) ----
+    // ---- แสดง rpm, สถานะการกดเกียร์ (SHIFT) และแถวตารางจูนที่ใช้งานอยู่ ----
     static int lastShownRPM = -1;
     int rpmNow = currentRPM;
     if (rpmNow != lastShownRPM)
@@ -1219,6 +1394,16 @@ void loop()
         lastShownShift = shiftNow;
     }
 
+    static int lastHighlightBin = -2;
+    static int lastHighlightShift = -1;
+    int binNow = connected ? findActiveBin(rpmNow) : -1;
+    if (binNow != lastHighlightBin || shiftNow != lastHighlightShift)
+    {
+        updateActiveBinUI(binNow, shiftNow != 0);
+        lastHighlightBin = binNow;
+        lastHighlightShift = shiftNow;
+    }
+
     // ---- ปุ่ม LOAD / SAVE ----
     if (uiLoadReq)
     {
@@ -1231,9 +1416,9 @@ void loop()
         {
             setMsg("");
             setStatus("Loading...", 0x00BFFF);
-            op = OP_LOAD_DEG;
+            op = OP_LOAD_RPM;
             opStartMs = now;
-            sendRead(ADDR_DEG, BINS);
+            sendRead(ADDR_RPM_BIN, BINS);
         }
     }
 
@@ -1248,13 +1433,24 @@ void loop()
         {
             setMsg("");
             setStatus("Saving...", 0x00BFFF);
-            op = OP_SAVE_DEG;
+            op = OP_SAVE_RPM;
             opStartMs = now;
-            sendWrite(ADDR_DEG, saveDeg);
+            sendWrite(ADDR_RPM_BIN, saveRpmBin);
         }
     }
 
     // ---- ผลตอบกลับจาก GD32 ----
+    if (evRpmBinRead)
+    {
+        evRpmBinRead = false;
+        if (op == OP_LOAD_RPM)
+        {
+            fillRpmBinUI();
+            op = OP_LOAD_DEG;
+            opStartMs = now;
+            sendRead(ADDR_DEG, BINS);
+        }
+    }
     if (evDegRead)
     {
         evDegRead = false;
@@ -1285,6 +1481,18 @@ void loop()
             fillSensUI();
             op = OP_IDLE;
             setStatus("Loaded", 0x00FF00);
+        }
+    }
+    if (evRpmBinAck)
+    {
+        evRpmBinAck = false;
+        if (op == OP_SAVE_RPM)
+        {
+            memcpy(rxRpmBin, saveRpmBin, sizeof(rxRpmBin));
+            refreshActiveBinSummary(activeBin, shiftNow != 0);
+            op = OP_SAVE_DEG;
+            opStartMs = now;
+            sendWrite(ADDR_DEG, saveDeg);
         }
     }
     if (evDegAck)
