@@ -214,9 +214,11 @@ volatile int selIdx = -1;
 #define MB_ID 0x01
 #define ADDR_RPM 0x2002
 #define ADDR_SENS 0x2004
+#define ADDR_BT_NAME 0x2010
 #define ADDR_RPM_BIN 0x3000
 #define ADDR_DEG 0x4000
 #define ADDR_PLS 0x5000
+#define BT_NAME_MAX_LEN 16
 #define RPM_BIN_MIN 0    // รอบในตารางจูน 0-13000 (ตรงกับ RPM_MAX ใน GD32)
 #define RPM_BIN_MAX 13000
 #define DEG_MAX_X10 1000 // องศา 0-100
@@ -247,6 +249,7 @@ volatile bool evRpmBinAck = false;
 volatile bool evDegAck = false;
 volatile bool evPlsAck = false;
 volatile bool evSensAck = false;
+volatile bool evBtNameAck = false;
 
 enum Op
 {
@@ -258,7 +261,8 @@ enum Op
     OP_SAVE_RPM,
     OP_SAVE_DEG,
     OP_SAVE_PLS,
-    OP_SAVE_SENS
+    OP_SAVE_SENS,
+    OP_SAVE_BT_NAME
 };
 static Op op = OP_IDLE;
 static uint32_t opStartMs = 0;
@@ -266,12 +270,19 @@ static int saveRpmBin[BINS];
 static int saveDeg[BINS];
 static int savePls[BINS];
 static int saveSens = 1650;
+static int saveBtNameRegs[BT_NAME_MAX_LEN / 2];
+static uint8_t btNameRegQty = 0;
+static char pendingBtName[BT_NAME_MAX_LEN + 1] = "";
+static bool justRenamedBt = false;
 
 volatile bool uiLoadReq = false;
 volatile bool uiSaveReq = false;
 volatile bool uiScanReq = false;
 volatile bool uiSelectReq = false;
 volatile bool uiCloseReq = false;
+volatile bool uiBtNameOpenReq = false;
+volatile bool uiBtNameApplyReq = false;
+volatile bool uiBtNameCancelReq = false;
 
 // ==========================================
 // 4. ตัวแปรสำหรับ LVGL
@@ -290,8 +301,12 @@ lv_obj_t *label_active_bin;
 lv_obj_t *btn_load;
 lv_obj_t *btn_save;
 lv_obj_t *btn_scan;
+lv_obj_t *btn_bt_name;
 lv_obj_t *dev_panel;
 lv_obj_t *dev_list;
+lv_obj_t *bt_name_panel;
+lv_obj_t *ta_bt_name;
+lv_obj_t *lbl_bt_name_err;
 lv_obj_t *right_panel;
 lv_obj_t *row_bg[BINS];
 lv_obj_t *lbl_arrow[BINS];
@@ -304,6 +319,7 @@ lv_obj_t *kb;
 static int activeBin = -1; // แถวตารางจูนที่กำลังใช้งานตามรอบเครื่อง (-1 = ไม่มีรอบ/ไม่ได้เชื่อมต่อ)
 
 #define KB_HEIGHT 200
+#define KB_TEXT_HEIGHT 220
 
 // ==========================================
 // 5. ฟังก์ชัน Bridge ให้ LVGL คุยกับหน้าจอ
@@ -503,6 +519,8 @@ static void handleFrame(const char *s, size_t n)
                 evPlsAck = true;
             else if (addr == ADDR_SENS && b[5] == 1)
                 evSensAck = true;
+            else if (addr == ADDR_BT_NAME && b[5] > 0 && b[5] == btNameRegQty)
+                evBtNameAck = true;
         }
     }
 }
@@ -531,11 +549,24 @@ static void ta_event_cb(lv_event_t *e)
 
     if (code == LV_EVENT_FOCUSED || code == LV_EVENT_CLICKED)
     {
+        if (ta == ta_bt_name)
+        {
+            lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_UPPER);
+            lv_obj_set_size(kb, 800, KB_TEXT_HEIGHT);
+            lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+        }
+        else
+        {
+            lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_NUMBER);
+            lv_obj_set_size(kb, 800, KB_HEIGHT);
+            lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+        }
+
         lv_keyboard_set_textarea(kb, ta);
         lv_obj_clear_flag(kb, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(kb);
 
-        if (ta != ta_sens)
+        if (ta != ta_sens && ta != ta_bt_name)
         {
             // ย่นตารางไม่ให้คีย์บอร์ดทับ แล้วเลื่อนช่องที่แก้ให้อยู่ในมุมมอง
             lv_obj_set_height(right_panel, screenHeight - KB_HEIGHT - 10);
@@ -549,7 +580,10 @@ static void ta_event_cb(lv_event_t *e)
         lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_state(ta, LV_STATE_FOCUSED);
         lv_obj_set_height(right_panel, 470);
-        refreshActiveBinSummary(activeBin, currentShift != 0);
+        if (ta == ta_bt_name && code == LV_EVENT_READY)
+            uiBtNameApplyReq = true;
+        else
+            refreshActiveBinSummary(activeBin, currentShift != 0);
     }
 }
 
@@ -557,6 +591,9 @@ static void btn_load_event_cb(lv_event_t *e) { uiLoadReq = true; }
 static void btn_save_event_cb(lv_event_t *e) { uiSaveReq = true; }
 static void btn_scan_event_cb(lv_event_t *e) { uiScanReq = true; }
 static void btn_close_event_cb(lv_event_t *e) { uiCloseReq = true; }
+static void btn_bt_name_open_cb(lv_event_t *e) { uiBtNameOpenReq = true; }
+static void btn_bt_name_apply_cb(lv_event_t *e) { uiBtNameApplyReq = true; }
+static void btn_bt_name_cancel_cb(lv_event_t *e) { uiBtNameCancelReq = true; }
 
 static void dev_item_cb(lv_event_t *e)
 {
@@ -857,12 +894,21 @@ void build_ui()
     lv_obj_align(label_active_bin, LV_ALIGN_TOP_MID, 0, 265);
 
     btn_scan = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_scan, 190, 50);
-    lv_obj_align(btn_scan, LV_ALIGN_BOTTOM_MID, 0, -118);
+    lv_obj_set_size(btn_scan, 92, 50);
+    lv_obj_align(btn_scan, LV_ALIGN_BOTTOM_LEFT, 4, -118);
     lv_obj_add_event_cb(btn_scan, btn_scan_event_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *lbl_scan = lv_label_create(btn_scan);
     lv_label_set_text(lbl_scan, "SCAN BT");
     lv_obj_center(lbl_scan);
+
+    btn_bt_name = lv_btn_create(left_panel);
+    lv_obj_set_size(btn_bt_name, 92, 50);
+    lv_obj_set_style_bg_color(btn_bt_name, lv_color_hex(0x1E6FA8), 0);
+    lv_obj_align(btn_bt_name, LV_ALIGN_BOTTOM_RIGHT, -4, -118);
+    lv_obj_add_event_cb(btn_bt_name, btn_bt_name_open_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl_bt_name_btn = lv_label_create(btn_bt_name);
+    lv_label_set_text(lbl_bt_name_btn, "BT NAME");
+    lv_obj_center(lbl_bt_name_btn);
 
     btn_load = lv_btn_create(left_panel);
     lv_obj_set_size(btn_load, 190, 50);
@@ -993,6 +1039,55 @@ void build_ui()
     lv_obj_center(lbl_close);
 
     lv_obj_add_flag(dev_panel, LV_OBJ_FLAG_HIDDEN);
+
+    // --- หน้าต่างเปลี่ยนชื่อ Bluetooth (อยู่ครึ่งบนไม่โดนคีย์บอร์ดบัง) ---
+    bt_name_panel = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(bt_name_panel, 460, 225);
+    lv_obj_align(bt_name_panel, LV_ALIGN_TOP_MID, 0, 18);
+    lv_obj_set_style_pad_all(bt_name_panel, 12, 0);
+    lv_obj_set_style_bg_color(bt_name_panel, lv_color_hex(0x2A2A2A), 0);
+    lv_obj_set_style_border_color(bt_name_panel, lv_color_hex(0x1E6FA8), 0);
+    lv_obj_set_style_border_width(bt_name_panel, 2, 0);
+    lv_obj_clear_flag(bt_name_panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *bt_title = lv_label_create(bt_name_panel);
+    lv_label_set_text(bt_title, "Rename Bluetooth");
+    lv_obj_set_style_text_color(bt_title, lv_color_white(), 0);
+    lv_obj_align(bt_title, LV_ALIGN_TOP_MID, 0, 0);
+
+    lbl_bt_name_err = lv_label_create(bt_name_panel);
+    lv_label_set_text(lbl_bt_name_err, "Max 16 chars (A-Z, 0-9, -, _)");
+    lv_obj_set_style_text_color(lbl_bt_name_err, lv_color_hex(0xBBBBBB), 0);
+    lv_obj_align(lbl_bt_name_err, LV_ALIGN_TOP_MID, 0, 28);
+
+    ta_bt_name = lv_textarea_create(bt_name_panel);
+    lv_obj_set_size(ta_bt_name, 420, 48);
+    lv_obj_align(ta_bt_name, LV_ALIGN_TOP_MID, 0, 62);
+    lv_textarea_set_one_line(ta_bt_name, true);
+    lv_textarea_set_max_length(ta_bt_name, BT_NAME_MAX_LEN);
+    lv_textarea_set_placeholder_text(ta_bt_name, "New BT name");
+    lv_obj_set_style_text_color(ta_bt_name, lv_color_black(), 0);
+    lv_obj_add_event_cb(ta_bt_name, ta_event_cb, LV_EVENT_ALL, NULL);
+
+    lv_obj_t *btn_bt_cancel = lv_btn_create(bt_name_panel);
+    lv_obj_set_size(btn_bt_cancel, 160, 46);
+    lv_obj_set_style_bg_color(btn_bt_cancel, lv_color_hex(0x555555), 0);
+    lv_obj_align(btn_bt_cancel, LV_ALIGN_BOTTOM_LEFT, 10, 0);
+    lv_obj_add_event_cb(btn_bt_cancel, btn_bt_name_cancel_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl_bt_cancel = lv_label_create(btn_bt_cancel);
+    lv_label_set_text(lbl_bt_cancel, "CANCEL");
+    lv_obj_center(lbl_bt_cancel);
+
+    lv_obj_t *btn_bt_apply = lv_btn_create(bt_name_panel);
+    lv_obj_set_size(btn_bt_apply, 180, 46);
+    lv_obj_set_style_bg_color(btn_bt_apply, lv_color_hex(0x16803C), 0);
+    lv_obj_align(btn_bt_apply, LV_ALIGN_BOTTOM_RIGHT, -10, 0);
+    lv_obj_add_event_cb(btn_bt_apply, btn_bt_name_apply_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl_bt_apply = lv_label_create(btn_bt_apply);
+    lv_label_set_text(lbl_bt_apply, "SET NAME");
+    lv_obj_center(lbl_bt_apply);
+
+    lv_obj_add_flag(bt_name_panel, LV_OBJ_FLAG_HIDDEN);
 }
 
 // ==========================================
@@ -1159,7 +1254,10 @@ static void startScan()
         pClient->disconnect();
 
     connected = false;
+    justRenamedBt = false;
     op = OP_IDLE;
+    lv_obj_add_flag(bt_name_panel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
 
     devCount = 0;
     shownCount = 0;
@@ -1349,6 +1447,7 @@ void loop()
         lastConn = connected;
         if (connected)
         {
+            justRenamedBt = false;
             setStatus("Connected", 0x00FF00);
             setMsg(selName, 0xFFFFFF);
         }
@@ -1357,7 +1456,13 @@ void loop()
             op = OP_IDLE;
             currentRPM = 0;
             currentShift = 0;
-            if (!scanning && !doConnect)
+            lv_obj_add_flag(bt_name_panel, LV_OBJ_FLAG_HIDDEN);
+            if (justRenamedBt)
+            {
+                setStatus("BT Renamed!", 0x00FF00);
+                setMsg("Wait 2s, press SCAN BT", 0xFFDD00);
+            }
+            else if (!scanning && !doConnect)
             {
                 setStatus("Not connected", 0xFFAA00);
                 setMsg("Press SCAN BT", 0xAAAAAA);
@@ -1522,6 +1627,120 @@ void loop()
         {
             op = OP_IDLE;
             setStatus("Saved", 0x00FF00);
+        }
+    }
+
+    // ---- หน้าต่างเปลี่ยนชื่อ BT ----
+    if (uiBtNameOpenReq)
+    {
+        uiBtNameOpenReq = false;
+        if (!connected)
+            setMsg("Not connected");
+        else if (op != OP_IDLE)
+            setMsg("Busy");
+        else
+        {
+            char initName[BT_NAME_MAX_LEN + 1];
+            strncpy(initName, selName, BT_NAME_MAX_LEN);
+            initName[BT_NAME_MAX_LEN] = 0;
+            lv_textarea_set_text(ta_bt_name, initName);
+            lv_label_set_text(lbl_bt_name_err, "Max 16 chars (A-Z, 0-9, -, _)");
+            lv_obj_set_style_text_color(lbl_bt_name_err, lv_color_hex(0xBBBBBB), 0);
+
+            lv_obj_clear_flag(bt_name_panel, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(bt_name_panel);
+
+            lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_UPPER);
+            lv_obj_set_size(kb, 800, KB_TEXT_HEIGHT);
+            lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+            lv_keyboard_set_textarea(kb, ta_bt_name);
+            lv_obj_clear_flag(kb, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(kb);
+            lv_obj_add_state(ta_bt_name, LV_STATE_FOCUSED);
+        }
+    }
+
+    if (uiBtNameCancelReq)
+    {
+        uiBtNameCancelReq = false;
+        lv_keyboard_set_textarea(kb, NULL);
+        lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_state(ta_bt_name, LV_STATE_FOCUSED);
+        lv_obj_add_flag(bt_name_panel, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    if (uiBtNameApplyReq)
+    {
+        uiBtNameApplyReq = false;
+        if (!connected)
+        {
+            lv_obj_add_flag(bt_name_panel, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
+            setMsg("Not connected");
+        }
+        else if (op != OP_IDLE)
+        {
+            setMsg("Busy");
+        }
+        else
+        {
+            const char *raw = lv_textarea_get_text(ta_bt_name);
+            size_t nlen = strlen(raw);
+            bool valid = (nlen >= 1 && nlen <= BT_NAME_MAX_LEN);
+            for (size_t i = 0; valid && i < nlen; i++)
+            {
+                unsigned char ch = (unsigned char)raw[i];
+                if (ch < 0x20 || ch > 0x7E || ch == '=' || ch == ',')
+                    valid = false;
+            }
+
+            if (!valid)
+            {
+                lv_label_set_text(lbl_bt_name_err, "Invalid! Use 1-16 ASCII chars (no = or ,)");
+                lv_obj_set_style_text_color(lbl_bt_name_err, lv_color_hex(0xFF5555), 0);
+            }
+            else
+            {
+                strncpy(pendingBtName, raw, BT_NAME_MAX_LEN);
+                pendingBtName[BT_NAME_MAX_LEN] = 0;
+                btNameRegQty = (uint8_t)((nlen + 1) / 2);
+                for (uint8_t i = 0; i < btNameRegQty; i++)
+                {
+                    uint8_t hi = (uint8_t)pendingBtName[i * 2];
+                    uint8_t lo = (i * 2 + 1 < nlen) ? (uint8_t)pendingBtName[i * 2 + 1] : 0;
+                    saveBtNameRegs[i] = ((int)hi << 8) | lo;
+                }
+
+                lv_keyboard_set_textarea(kb, NULL);
+                lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_clear_state(ta_bt_name, LV_STATE_FOCUSED);
+                lv_obj_add_flag(bt_name_panel, LV_OBJ_FLAG_HIDDEN);
+
+                setStatus("Renaming...", 0x00BFFF);
+                setMsg(pendingBtName, 0xFFDD00);
+                op = OP_SAVE_BT_NAME;
+                opStartMs = now;
+                sendWrite(ADDR_BT_NAME, saveBtNameRegs, btNameRegQty);
+            }
+        }
+    }
+
+    if (evBtNameAck)
+    {
+        evBtNameAck = false;
+        if (op == OP_SAVE_BT_NAME)
+        {
+            strncpy(selName, pendingBtName, sizeof(selName) - 1);
+            selName[sizeof(selName) - 1] = 0;
+            op = OP_IDLE;
+            justRenamedBt = true;
+
+            // ตัดการเชื่อมต่อ BLE เพื่อให้ AC6328A กลับเข้าโหมด AT รับคำสั่ง AT+NAME + AT+RESET จาก GD32
+            if (pClient != nullptr && pClient->isConnected())
+                pClient->disconnect();
+            connected = false;
+            setStatus("BT Renamed!", 0x00FF00);
+            setMsg("Wait 2s, press SCAN BT", 0xFFDD00);
         }
     }
 
