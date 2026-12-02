@@ -242,18 +242,15 @@ static int rxRpmBin[BINS] = {3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500,
 static int rxDeg[BINS];
 static int rxPls[BINS];
 static int rxSens = 1650;
-static int rxPhase = 0; // องศาห่างคอยล์ 2 (0x2005): 0 = 1 สูบ/ปิด PC7, 180/270/285/360/435/450/540 = 2 สูบ
-static const int PHASE_OPTS[] = {0, 180, 270, 285, 360, 435, 450, 540};
+static int rxPhase = 0; // องศาห่างคอยล์ 2 (0x2005): 0 = 1 สูบ/ปิด PC7, 180/270/285/360 = 2 สูบ
+static const int PHASE_OPTS[] = {0, 180, 270, 285, 360};
 static const int PHASE_OPT_COUNT = (int)(sizeof(PHASE_OPTS) / sizeof(PHASE_OPTS[0]));
 static const char *PHASE_OPT_LABELS =
     "1 Cyl (0)\n"
     "2C 180 deg\n"
     "2C 270 deg\n"
     "2C 285 deg\n"
-    "2C 360 deg\n"
-    "2C 435 deg\n"
-    "2C 450 deg\n"
-    "2C 540 deg";
+    "2C 360 deg";
 volatile bool evRpmBinRead = false;
 volatile bool evDegRead = false;
 volatile bool evPlsRead = false;
@@ -927,7 +924,7 @@ void build_ui()
     lv_obj_set_style_text_color(ta_sens, lv_color_black(), 0);
     lv_obj_add_event_cb(ta_sens, ta_event_cb, LV_EVENT_ALL, NULL);
 
-    // --- ตัวเลือกโหมดคอยล์ 2 / องศาข้อเหวี่ยง (0x2005: 0 = 1 สูบ, 180/270/285/360/435/450/540 = 2 สูบ) ---
+    // --- ตัวเลือกโหมดคอยล์ 2 / องศาข้อเหวี่ยง (0x2005: 0 = 1 สูบ, 180/270/285/360 = 2 สูบ) ---
     lv_obj_t *lbl_phase = lv_label_create(left_panel);
     lv_label_set_text(lbl_phase, "Coil2");
     lv_obj_set_style_text_color(lbl_phase, lv_color_white(), 0);
