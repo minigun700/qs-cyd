@@ -214,6 +214,7 @@ volatile int selIdx = -1;
 #define MB_ID 0x01
 #define ADDR_RPM 0x2002
 #define ADDR_SENS 0x2004
+#define ADDR_PHASE 0x2005
 #define ADDR_BT_NAME 0x2010
 #define ADDR_RPM_BIN 0x3000
 #define ADDR_DEG 0x4000
@@ -241,14 +242,28 @@ static int rxRpmBin[BINS] = {3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500,
 static int rxDeg[BINS];
 static int rxPls[BINS];
 static int rxSens = 1650;
+static int rxPhase = 0; // องศาห่างคอยล์ 2 (0x2005): 0 = 1 สูบ/ปิด PC7, 180/270/285/360/435/450/540 = 2 สูบ
+static const int PHASE_OPTS[] = {0, 180, 270, 285, 360, 435, 450, 540};
+static const int PHASE_OPT_COUNT = (int)(sizeof(PHASE_OPTS) / sizeof(PHASE_OPTS[0]));
+static const char *PHASE_OPT_LABELS =
+    "1 Cyl (0)\n"
+    "2C 180 deg\n"
+    "2C 270 deg\n"
+    "2C 285 deg\n"
+    "2C 360 deg\n"
+    "2C 435 deg\n"
+    "2C 450 deg\n"
+    "2C 540 deg";
 volatile bool evRpmBinRead = false;
 volatile bool evDegRead = false;
 volatile bool evPlsRead = false;
 volatile bool evSensRead = false;
+volatile bool evPhaseRead = false;
 volatile bool evRpmBinAck = false;
 volatile bool evDegAck = false;
 volatile bool evPlsAck = false;
 volatile bool evSensAck = false;
+volatile bool evPhaseAck = false;
 volatile bool evBtNameAck = false;
 
 enum Op
@@ -258,10 +273,12 @@ enum Op
     OP_LOAD_DEG,
     OP_LOAD_PLS,
     OP_LOAD_SENS,
+    OP_LOAD_PHASE,
     OP_SAVE_RPM,
     OP_SAVE_DEG,
     OP_SAVE_PLS,
     OP_SAVE_SENS,
+    OP_SAVE_PHASE,
     OP_SAVE_BT_NAME
 };
 static Op op = OP_IDLE;
@@ -270,6 +287,7 @@ static int saveRpmBin[BINS];
 static int saveDeg[BINS];
 static int savePls[BINS];
 static int saveSens = 1650;
+static int savePhase = 0;
 static int saveBtNameRegs[BT_NAME_MAX_LEN / 2];
 static uint8_t btNameRegQty = 0;
 static char pendingBtName[BT_NAME_MAX_LEN + 1] = "";
@@ -314,6 +332,7 @@ lv_obj_t *ta_rpm[BINS];
 lv_obj_t *ta_deg[BINS];
 lv_obj_t *ta_pls[BINS];
 lv_obj_t *ta_sens;
+lv_obj_t *dd_phase;
 lv_obj_t *kb;
 
 static int activeBin = -1; // แถวตารางจูนที่กำลังใช้งานตามรอบเครื่อง (-1 = ไม่มีรอบ/ไม่ได้เชื่อมต่อ)
@@ -492,6 +511,11 @@ static void handleFrame(const char *s, size_t n)
             rxSens = ((int)b[5] << 8) | b[6];
             evSensRead = true;
         }
+        else if (addr == ADDR_PHASE && bc == 2)
+        {
+            rxPhase = ((int)b[5] << 8) | b[6];
+            evPhaseRead = true;
+        }
         else if ((addr == ADDR_RPM_BIN || addr == ADDR_DEG || addr == ADDR_PLS) && bc == BINS * 2)
         {
             int *dst = (addr == ADDR_RPM_BIN) ? rxRpmBin : (addr == ADDR_DEG) ? rxDeg : rxPls;
@@ -519,6 +543,8 @@ static void handleFrame(const char *s, size_t n)
                 evPlsAck = true;
             else if (addr == ADDR_SENS && b[5] == 1)
                 evSensAck = true;
+            else if (addr == ADDR_PHASE && b[5] == 1)
+                evPhaseAck = true;
             else if (addr == ADDR_BT_NAME && b[5] > 0 && b[5] == btNameRegQty)
                 evBtNameAck = true;
         }
@@ -748,6 +774,20 @@ static void fillSensUI()
     lv_textarea_set_text(ta_sens, t);
 }
 
+static void fillPhaseUI()
+{
+    int idx = 0;
+    for (int i = 0; i < PHASE_OPT_COUNT; i++)
+    {
+        if (PHASE_OPTS[i] == rxPhase)
+        {
+            idx = i;
+            break;
+        }
+    }
+    lv_dropdown_set_selected(dd_phase, (uint16_t)idx);
+}
+
 // อ่านค่าจากช่องกรอก ตรวจช่วง; คืน false พร้อมข้อความ ถ้ามีช่องผิด
 static bool collectSave()
 {
@@ -767,6 +807,9 @@ static bool collectSave()
         return false;
     }
     saveSens = mv;
+
+    uint16_t pIdx = lv_dropdown_get_selected(dd_phase);
+    savePhase = (pIdx < PHASE_OPT_COUNT) ? PHASE_OPTS[pIdx] : 0;
 
     for (int i = 0; i < BINS; i++)
     {
@@ -834,48 +877,48 @@ void build_ui()
     lv_obj_set_style_text_font(label_rpm, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_align(label_rpm, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(label_rpm, "RPM\n0");
-    lv_obj_align(label_rpm, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_align(label_rpm, LV_ALIGN_TOP_MID, 0, -2);
 
     // --- ไฟสถานะการกดเกียร์ (SHIFT) ล่าง RPM: แดง = ยังไม่กด, เขียว = กดเกียร์ ---
     shift_dot = lv_obj_create(left_panel);
     lv_obj_remove_style_all(shift_dot);
-    lv_obj_set_size(shift_dot, 22, 22);
+    lv_obj_set_size(shift_dot, 20, 20);
     lv_obj_set_style_radius(shift_dot, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(shift_dot, lv_color_hex(0xDD2222), 0);
     lv_obj_set_style_bg_opa(shift_dot, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(shift_dot, 2, 0);
     lv_obj_set_style_border_color(shift_dot, lv_color_hex(0x666666), 0);
-    lv_obj_align(shift_dot, LV_ALIGN_TOP_LEFT, 45, 102);
+    lv_obj_align(shift_dot, LV_ALIGN_TOP_LEFT, 45, 96);
 
     label_shift = lv_label_create(left_panel);
     lv_label_set_text(label_shift, "SHIFT: OFF");
     lv_obj_set_style_text_color(label_shift, lv_color_hex(0xFF6666), 0);
-    lv_obj_align(label_shift, LV_ALIGN_TOP_LEFT, 76, 105);
+    lv_obj_align(label_shift, LV_ALIGN_TOP_LEFT, 74, 98);
 
     label_status = lv_label_create(left_panel);
     lv_obj_set_style_text_font(label_status, &lv_font_montserrat_28, 0);
-    lv_label_set_long_mode(label_status, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(label_status, 190);
+    lv_label_set_long_mode(label_status, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(label_status, 198);
     lv_obj_set_style_text_align(label_status, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(label_status, LV_ALIGN_TOP_MID, 0, 130);
+    lv_obj_align(label_status, LV_ALIGN_TOP_MID, 0, 121);
     setStatus("Not connected", 0xFFAA00);
 
     label_msg = lv_label_create(left_panel);
-    lv_label_set_long_mode(label_msg, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(label_msg, 190);
+    lv_label_set_long_mode(label_msg, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(label_msg, 198);
     lv_obj_set_style_text_align(label_msg, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(label_msg, LV_ALIGN_TOP_MID, 0, 192);
+    lv_obj_align(label_msg, LV_ALIGN_TOP_MID, 0, 155);
     setMsg("Press SCAN BT", 0xAAAAAA);
 
     // --- ช่องปรับแรงดันอ้างอิงเซนเซอร์ Vref (V) ---
     lv_obj_t *lbl_sens = lv_label_create(left_panel);
     lv_label_set_text(lbl_sens, "Vref (V)");
     lv_obj_set_style_text_color(lbl_sens, lv_color_white(), 0);
-    lv_obj_align(lbl_sens, LV_ALIGN_TOP_LEFT, 10, 232);
+    lv_obj_align(lbl_sens, LV_ALIGN_TOP_LEFT, 8, 186);
 
     ta_sens = lv_textarea_create(left_panel);
-    lv_obj_set_size(ta_sens, 95, 42);
-    lv_obj_align(ta_sens, LV_ALIGN_TOP_RIGHT, -6, 218);
+    lv_obj_set_size(ta_sens, 96, 36);
+    lv_obj_align(ta_sens, LV_ALIGN_TOP_RIGHT, -4, 178);
     lv_textarea_set_one_line(ta_sens, true);
     lv_textarea_set_accepted_chars(ta_sens, "0123456789.");
     lv_textarea_set_max_length(ta_sens, 5);
@@ -884,6 +927,18 @@ void build_ui()
     lv_obj_set_style_text_color(ta_sens, lv_color_black(), 0);
     lv_obj_add_event_cb(ta_sens, ta_event_cb, LV_EVENT_ALL, NULL);
 
+    // --- ตัวเลือกโหมดคอยล์ 2 / องศาข้อเหวี่ยง (0x2005: 0 = 1 สูบ, 180/270/285/360/435/450/540 = 2 สูบ) ---
+    lv_obj_t *lbl_phase = lv_label_create(left_panel);
+    lv_label_set_text(lbl_phase, "Coil2");
+    lv_obj_set_style_text_color(lbl_phase, lv_color_white(), 0);
+    lv_obj_align(lbl_phase, LV_ALIGN_TOP_LEFT, 8, 228);
+
+    dd_phase = lv_dropdown_create(left_panel);
+    lv_dropdown_set_options_static(dd_phase, PHASE_OPT_LABELS);
+    lv_dropdown_set_selected(dd_phase, 0);
+    lv_obj_set_size(dd_phase, 128, 36);
+    lv_obj_align(dd_phase, LV_ALIGN_TOP_RIGHT, -4, 220);
+
     // --- แสดงแถวตารางจูนที่กำลังใช้งานอยู่ตามรอบเครื่อง ---
     label_active_bin = lv_label_create(left_panel);
     lv_obj_set_width(label_active_bin, 200);
@@ -891,35 +946,35 @@ void build_ui()
     lv_obj_set_style_text_align(label_active_bin, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(label_active_bin, lv_color_hex(0x888888), 0);
     lv_label_set_text(label_active_bin, "USE: -");
-    lv_obj_align(label_active_bin, LV_ALIGN_TOP_MID, 0, 265);
+    lv_obj_align(label_active_bin, LV_ALIGN_TOP_MID, 0, 264);
 
     btn_scan = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_scan, 92, 50);
-    lv_obj_align(btn_scan, LV_ALIGN_BOTTOM_LEFT, 4, -118);
+    lv_obj_set_size(btn_scan, 92, 46);
+    lv_obj_align(btn_scan, LV_ALIGN_BOTTOM_LEFT, 4, -102);
     lv_obj_add_event_cb(btn_scan, btn_scan_event_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *lbl_scan = lv_label_create(btn_scan);
     lv_label_set_text(lbl_scan, "SCAN BT");
     lv_obj_center(lbl_scan);
 
     btn_bt_name = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_bt_name, 92, 50);
+    lv_obj_set_size(btn_bt_name, 92, 46);
     lv_obj_set_style_bg_color(btn_bt_name, lv_color_hex(0x1E6FA8), 0);
-    lv_obj_align(btn_bt_name, LV_ALIGN_BOTTOM_RIGHT, -4, -118);
+    lv_obj_align(btn_bt_name, LV_ALIGN_BOTTOM_RIGHT, -4, -102);
     lv_obj_add_event_cb(btn_bt_name, btn_bt_name_open_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *lbl_bt_name_btn = lv_label_create(btn_bt_name);
     lv_label_set_text(lbl_bt_name_btn, "BT NAME");
     lv_obj_center(lbl_bt_name_btn);
 
     btn_load = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_load, 190, 50);
-    lv_obj_align(btn_load, LV_ALIGN_BOTTOM_MID, 0, -59);
+    lv_obj_set_size(btn_load, 190, 46);
+    lv_obj_align(btn_load, LV_ALIGN_BOTTOM_MID, 0, -51);
     lv_obj_add_event_cb(btn_load, btn_load_event_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *lbl_load = lv_label_create(btn_load);
     lv_label_set_text(lbl_load, "LOAD TUNE");
     lv_obj_center(lbl_load);
 
     btn_save = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_save, 190, 50);
+    lv_obj_set_size(btn_save, 190, 46);
     lv_obj_set_style_bg_color(btn_save, lv_color_hex(0xCC0000), 0);
     lv_obj_align(btn_save, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_add_event_cb(btn_save, btn_save_event_cb, LV_EVENT_CLICKED, NULL);
@@ -1584,6 +1639,17 @@ void loop()
         if (op == OP_LOAD_SENS)
         {
             fillSensUI();
+            op = OP_LOAD_PHASE;
+            opStartMs = now;
+            sendRead(ADDR_PHASE, 1);
+        }
+    }
+    if (evPhaseRead)
+    {
+        evPhaseRead = false;
+        if (op == OP_LOAD_PHASE)
+        {
+            fillPhaseUI();
             op = OP_IDLE;
             setStatus("Loaded", 0x00FF00);
         }
@@ -1625,6 +1691,17 @@ void loop()
         evSensAck = false;
         if (op == OP_SAVE_SENS)
         {
+            op = OP_SAVE_PHASE;
+            opStartMs = now;
+            sendWrite(ADDR_PHASE, &savePhase, 1);
+        }
+    }
+    if (evPhaseAck)
+    {
+        evPhaseAck = false;
+        if (op == OP_SAVE_PHASE)
+        {
+            rxPhase = savePhase;
             op = OP_IDLE;
             setStatus("Saved", 0x00FF00);
         }
