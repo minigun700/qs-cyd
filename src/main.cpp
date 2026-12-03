@@ -220,6 +220,7 @@ volatile int selIdx = -1;
 #define ADDR_RPM_BIN 0x3000
 #define ADDR_DEG 0x4000
 #define ADDR_PLS 0x5000
+#define ADDR_VREF_BIN 0x6000
 #define BT_NAME_MAX_LEN 16
 #define RPM_BIN_MIN 0    // รอบในตารางจูน 0-13000 (ตรงกับ RPM_MAX ใน GD32)
 #define RPM_BIN_MAX 13000
@@ -244,6 +245,8 @@ static int rxRpmBin[BINS] = {3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500,
                              7000, 7500, 8000, 8500, 9000, 9500, 10000, 13000};
 static int rxDeg[BINS];
 static int rxPls[BINS];
+static int rxVrefBin[BINS] = {1650, 1650, 1650, 1650, 1650, 1650, 1650, 1650,
+                              1650, 1650, 1650, 1650, 1650, 1650, 1650, 1650};
 static int rxSens = 1650;
 static int rxPulse = 50; // ความกว้างพัลส์ขั้นต่ำเซนเซอร์เกียร์ (0x2006): 0-20000 us
 static int rxPhase = 0; // โหมดคอยล์ 2 (0x2005): 0 = 1 สูบ/ปิด PC7, 180/270/285/360 = 2 สูบ retard, 720 = retard คอยล์ 1 + cut คอยล์ 2
@@ -259,12 +262,14 @@ static const char *PHASE_OPT_LABELS =
 volatile bool evRpmBinRead = false;
 volatile bool evDegRead = false;
 volatile bool evPlsRead = false;
+volatile bool evVrefBinRead = false;
 volatile bool evSensRead = false;
 volatile bool evPulseRead = false;
 volatile bool evPhaseRead = false;
 volatile bool evRpmBinAck = false;
 volatile bool evDegAck = false;
 volatile bool evPlsAck = false;
+volatile bool evVrefBinAck = false;
 volatile bool evSensAck = false;
 volatile bool evPulseAck = false;
 volatile bool evPhaseAck = false;
@@ -276,13 +281,13 @@ enum Op
     OP_LOAD_RPM,
     OP_LOAD_DEG,
     OP_LOAD_PLS,
-    OP_LOAD_SENS,
+    OP_LOAD_VREF,
     OP_LOAD_PULSE,
     OP_LOAD_PHASE,
     OP_SAVE_RPM,
     OP_SAVE_DEG,
     OP_SAVE_PLS,
-    OP_SAVE_SENS,
+    OP_SAVE_VREF,
     OP_SAVE_PULSE,
     OP_SAVE_PHASE,
     OP_SAVE_BT_NAME
@@ -292,6 +297,7 @@ static uint32_t opStartMs = 0;
 static int saveRpmBin[BINS];
 static int saveDeg[BINS];
 static int savePls[BINS];
+static int saveVrefBin[BINS];
 static int saveSens = 1650;
 static int savePulse = 50;
 static int savePhase = 0;
@@ -338,6 +344,7 @@ lv_obj_t *lbl_arrow[BINS];
 lv_obj_t *ta_rpm[BINS];
 lv_obj_t *ta_deg[BINS];
 lv_obj_t *ta_pls[BINS];
+lv_obj_t *ta_vref[BINS];
 lv_obj_t *ta_sens;
 lv_obj_t *ta_pulse;
 lv_obj_t *dd_phase;
@@ -529,9 +536,9 @@ static void handleFrame(const char *s, size_t n)
             rxPhase = ((int)b[5] << 8) | b[6];
             evPhaseRead = true;
         }
-        else if ((addr == ADDR_RPM_BIN || addr == ADDR_DEG || addr == ADDR_PLS) && bc == BINS * 2)
+        else if ((addr == ADDR_RPM_BIN || addr == ADDR_DEG || addr == ADDR_PLS || addr == ADDR_VREF_BIN) && bc == BINS * 2)
         {
-            int *dst = (addr == ADDR_RPM_BIN) ? rxRpmBin : (addr == ADDR_DEG) ? rxDeg : rxPls;
+            int *dst = (addr == ADDR_RPM_BIN) ? rxRpmBin : (addr == ADDR_DEG) ? rxDeg : (addr == ADDR_VREF_BIN) ? rxVrefBin : rxPls;
             for (int i = 0; i < BINS; i++)
             {
                 dst[i] = ((int)b[5 + i * 2] << 8) | b[6 + i * 2];
@@ -540,6 +547,8 @@ static void handleFrame(const char *s, size_t n)
                 evRpmBinRead = true;
             else if (addr == ADDR_DEG)
                 evDegRead = true;
+            else if (addr == ADDR_VREF_BIN)
+                evVrefBinRead = true;
             else
                 evPlsRead = true;
         }
@@ -554,6 +563,8 @@ static void handleFrame(const char *s, size_t n)
                 evDegAck = true;
             else if (addr == ADDR_PLS && b[5] == BINS)
                 evPlsAck = true;
+            else if (addr == ADDR_VREF_BIN && b[5] == BINS)
+                evVrefBinAck = true;
             else if (addr == ADDR_SENS && b[5] == 1)
                 evSensAck = true;
             else if (addr == ADDR_PULSE && b[5] == 1)
@@ -622,9 +633,38 @@ static void ta_event_cb(lv_event_t *e)
         lv_obj_clear_state(ta, LV_STATE_FOCUSED);
         lv_obj_set_height(right_panel, 470);
         if (ta == ta_bt_name && code == LV_EVENT_READY)
+        {
             uiBtNameApplyReq = true;
+        }
+        else if (ta == ta_sens && code == LV_EVENT_READY)
+        {
+            const char *ss = lv_textarea_get_text(ta_sens);
+            if (ss[0] != 0)
+            {
+                float vf = atof(ss);
+                int mv = (int)(vf * 1000.0f + 0.5f);
+                if (vf >= 0.0f && mv >= VREF_MIN_MV && mv <= VREF_MAX_MV)
+                {
+                    char t[12];
+                    snprintf(t, sizeof(t), "%d.%03d", mv / 1000, mv % 1000);
+                    lv_textarea_set_text(ta_sens, t);
+                    for (int i = 0; i < BINS; i++)
+                    {
+                        lv_textarea_set_text(ta_vref[i], t);
+                    }
+                    setMsg("Filled all Vref", 0x00FF66);
+                    refreshActiveBinSummary(activeBin, currentShift != 0);
+                }
+                else
+                {
+                    setMsg("Vref: 0.000 - 3.300 V");
+                }
+            }
+        }
         else
+        {
             refreshActiveBinSummary(activeBin, currentShift != 0);
+        }
     }
 }
 
@@ -673,8 +713,11 @@ static void refreshActiveBinSummary(int bin, bool shifting)
 
     const char *sd = lv_textarea_get_text(ta_deg[bin]);
     const char *sp = lv_textarea_get_text(ta_pls[bin]);
+    const char *sv = lv_textarea_get_text(ta_vref[bin]);
 
-    if (sd[0] && sp[0])
+    if (sd[0] && sp[0] && sv[0])
+        lv_label_set_text_fmt(label_active_bin, "%d: %s/%s/%sV", rxRpmBin[bin], sd, sp, sv);
+    else if (sd[0] && sp[0])
         lv_label_set_text_fmt(label_active_bin, "USE %d: %s / %sms", rxRpmBin[bin], sd, sp);
     else
         lv_label_set_text_fmt(label_active_bin, "USE #%d (%d)", bin + 1, rxRpmBin[bin]);
@@ -712,6 +755,10 @@ static void setRowHighlight(int i, bool active, bool shifting)
         lv_obj_set_style_bg_color(ta_pls[i], lv_color_hex(cellBg), 0);
         lv_obj_set_style_border_color(ta_pls[i], lv_color_hex(border), 0);
         lv_obj_set_style_border_width(ta_pls[i], 2, 0);
+
+        lv_obj_set_style_bg_color(ta_vref[i], lv_color_hex(cellBg), 0);
+        lv_obj_set_style_border_color(ta_vref[i], lv_color_hex(border), 0);
+        lv_obj_set_style_border_width(ta_vref[i], 2, 0);
     }
     else
     {
@@ -731,6 +778,10 @@ static void setRowHighlight(int i, bool active, bool shifting)
         lv_obj_set_style_bg_color(ta_pls[i], lv_color_white(), 0);
         lv_obj_set_style_border_color(ta_pls[i], lv_color_hex(0x666666), 0);
         lv_obj_set_style_border_width(ta_pls[i], 1, 0);
+
+        lv_obj_set_style_bg_color(ta_vref[i], lv_color_white(), 0);
+        lv_obj_set_style_border_color(ta_vref[i], lv_color_hex(0x666666), 0);
+        lv_obj_set_style_border_width(ta_vref[i], 1, 0);
     }
 }
 
@@ -792,6 +843,24 @@ static void fillSensUI()
     lv_textarea_set_text(ta_sens, t);
 }
 
+static void fillVrefBinUI()
+{
+    char t[12];
+    for (int i = 0; i < BINS; i++)
+    {
+        int v = rxVrefBin[i];
+        if (v < VREF_MIN_MV)
+            v = VREF_MIN_MV;
+        if (v > VREF_MAX_MV)
+            v = VREF_MAX_MV;
+        snprintf(t, sizeof(t), "%d.%03d", v / 1000, v % 1000);
+        lv_textarea_set_text(ta_vref[i], t);
+    }
+    rxSens = rxVrefBin[0];
+    fillSensUI();
+    refreshActiveBinSummary(activeBin, currentShift != 0);
+}
+
 static void fillPulseUI()
 {
     char t[12];
@@ -823,21 +892,6 @@ static bool collectSave()
 {
     char m[48];
 
-    const char *ss = lv_textarea_get_text(ta_sens);
-    if (ss[0] == 0)
-    {
-        setMsg("Vref (V) is empty");
-        return false;
-    }
-    float vf = atof(ss);
-    int mv = (int)(vf * 1000.0f + 0.5f);
-    if (vf < 0.0f || mv < VREF_MIN_MV || mv > VREF_MAX_MV)
-    {
-        setMsg("Vref: 0.000 - 3.300 V");
-        return false;
-    }
-    saveSens = mv;
-
     const char *spulse = lv_textarea_get_text(ta_pulse);
     if (spulse[0] == 0)
     {
@@ -860,8 +914,9 @@ static bool collectSave()
         const char *sr = lv_textarea_get_text(ta_rpm[i]);
         const char *sd = lv_textarea_get_text(ta_deg[i]);
         const char *sp = lv_textarea_get_text(ta_pls[i]);
+        const char *sv = lv_textarea_get_text(ta_vref[i]);
 
-        if (sr[0] == 0 || sd[0] == 0 || sp[0] == 0)
+        if (sr[0] == 0 || sd[0] == 0 || sp[0] == 0 || sv[0] == 0)
         {
             snprintf(m, sizeof(m), "Row %d is empty", i + 1);
             setMsg(m);
@@ -871,6 +926,8 @@ static bool collectSave()
         int r = atoi(sr);
         int d = (int)(atof(sd) * 10.0f + 0.5f);
         int p = atoi(sp);
+        float vf = atof(sv);
+        int vm = (int)(vf * 1000.0f + 0.5f);
 
         if (r < RPM_BIN_MIN || r > RPM_BIN_MAX)
         {
@@ -896,11 +953,19 @@ static bool collectSave()
             setMsg(m);
             return false;
         }
+        if (vf < 0.0f || vm < VREF_MIN_MV || vm > VREF_MAX_MV)
+        {
+            snprintf(m, sizeof(m), "Row %d: Vref 0-3.300", i + 1);
+            setMsg(m);
+            return false;
+        }
 
         saveRpmBin[i] = r;
         saveDeg[i] = d;
         savePls[i] = p;
+        saveVrefBin[i] = vm;
     }
+    saveSens = saveVrefBin[0];
     return true;
 }
 
@@ -910,7 +975,7 @@ void build_ui()
 
     // --- แผงซ้าย: rpm / สถานะ / ปุ่ม ---
     lv_obj_t *left_panel = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(left_panel, 215, 470);
+    lv_obj_set_size(left_panel, 205, 470);
     lv_obj_align(left_panel, LV_ALIGN_TOP_LEFT, 5, 5);
     lv_obj_set_style_pad_all(left_panel, 6, 0);
     lv_obj_set_style_bg_color(left_panel, lv_color_hex(0x111111), 0);
@@ -932,77 +997,81 @@ void build_ui()
     lv_obj_set_style_bg_opa(shift_dot, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(shift_dot, 2, 0);
     lv_obj_set_style_border_color(shift_dot, lv_color_hex(0x666666), 0);
-    lv_obj_align(shift_dot, LV_ALIGN_TOP_LEFT, 45, 92);
+    lv_obj_align(shift_dot, LV_ALIGN_TOP_LEFT, 40, 92);
 
     label_shift = lv_label_create(left_panel);
     lv_label_set_text(label_shift, "SHIFT: OFF");
     lv_obj_set_style_text_color(label_shift, lv_color_hex(0xFF6666), 0);
-    lv_obj_align(label_shift, LV_ALIGN_TOP_LEFT, 74, 94);
+    lv_obj_align(label_shift, LV_ALIGN_TOP_LEFT, 68, 94);
 
     label_status = lv_label_create(left_panel);
     lv_obj_set_style_text_font(label_status, &lv_font_montserrat_28, 0);
     lv_label_set_long_mode(label_status, LV_LABEL_LONG_CLIP);
-    lv_obj_set_width(label_status, 198);
+    lv_obj_set_width(label_status, 188);
     lv_obj_set_style_text_align(label_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(label_status, LV_ALIGN_TOP_MID, 0, 114);
     setStatus("Not connected", 0xFFAA00);
 
     label_msg = lv_label_create(left_panel);
     lv_label_set_long_mode(label_msg, LV_LABEL_LONG_CLIP);
-    lv_obj_set_width(label_msg, 198);
+    lv_obj_set_width(label_msg, 188);
     lv_obj_set_style_text_align(label_msg, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(label_msg, LV_ALIGN_TOP_MID, 0, 146);
     setMsg("Press SCAN BT", 0xAAAAAA);
 
-    // --- ช่องปรับแรงดันอ้างอิงเซนเซอร์ Vref (V) ทศนิยม 3 ตำแหน่ง (0.000-3.300 V) ---
+    // --- ช่องกรอก Vref รวดเดียวทุกแถว (กด OK บนคีย์บอร์ดจะเติม Vref ทั้ง 16 ช่อง) ---
     lv_obj_t *lbl_sens = lv_label_create(left_panel);
-    lv_label_set_text(lbl_sens, "Vref (V)");
+    lv_label_set_text(lbl_sens, "All Vref");
     lv_obj_set_style_text_color(lbl_sens, lv_color_white(), 0);
-    lv_obj_align(lbl_sens, LV_ALIGN_TOP_LEFT, 8, 175);
+    lv_obj_align(lbl_sens, LV_ALIGN_TOP_LEFT, 4, 175);
 
     ta_sens = lv_textarea_create(left_panel);
-    lv_obj_set_size(ta_sens, 96, 34);
-    lv_obj_align(ta_sens, LV_ALIGN_TOP_RIGHT, -4, 166);
+    lv_obj_set_size(ta_sens, 88, 34);
+    lv_obj_align(ta_sens, LV_ALIGN_TOP_RIGHT, -2, 166);
     lv_textarea_set_one_line(ta_sens, true);
     lv_textarea_set_accepted_chars(ta_sens, "0123456789.");
     lv_textarea_set_max_length(ta_sens, 5);
     lv_textarea_set_placeholder_text(ta_sens, "0.000");
     lv_textarea_set_text(ta_sens, "1.650");
     lv_obj_set_style_text_color(ta_sens, lv_color_black(), 0);
+    lv_obj_set_style_pad_hor(ta_sens, 4, 0);
+    lv_obj_set_style_text_align(ta_sens, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_add_event_cb(ta_sens, ta_event_cb, LV_EVENT_ALL, NULL);
 
     // --- ช่องปรับความกว้างพัลส์ขั้นต่ำเซนเซอร์เกียร์ Pulse (us) (0x2006: 0-20000 us) ---
     lv_obj_t *lbl_pulse = lv_label_create(left_panel);
     lv_label_set_text(lbl_pulse, "Pulse(us)");
     lv_obj_set_style_text_color(lbl_pulse, lv_color_white(), 0);
-    lv_obj_align(lbl_pulse, LV_ALIGN_TOP_LEFT, 8, 213);
+    lv_obj_align(lbl_pulse, LV_ALIGN_TOP_LEFT, 4, 213);
 
     ta_pulse = lv_textarea_create(left_panel);
-    lv_obj_set_size(ta_pulse, 96, 34);
-    lv_obj_align(ta_pulse, LV_ALIGN_TOP_RIGHT, -4, 204);
+    lv_obj_set_size(ta_pulse, 88, 34);
+    lv_obj_align(ta_pulse, LV_ALIGN_TOP_RIGHT, -2, 204);
     lv_textarea_set_one_line(ta_pulse, true);
     lv_textarea_set_accepted_chars(ta_pulse, "0123456789");
     lv_textarea_set_max_length(ta_pulse, 5);
     lv_textarea_set_placeholder_text(ta_pulse, "0-20000");
     lv_textarea_set_text(ta_pulse, "50");
     lv_obj_set_style_text_color(ta_pulse, lv_color_black(), 0);
+    lv_obj_set_style_pad_hor(ta_pulse, 4, 0);
+    lv_obj_set_style_text_align(ta_pulse, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_add_event_cb(ta_pulse, ta_event_cb, LV_EVENT_ALL, NULL);
 
-    // --- ตัวเลือกโหมดคอยล์ 2 / องศาข้อเหวี่ยง (0x2005: 0 = 1 สูบ, 180/270/285/360 = 2 สูบ) ---
+    // --- ตัวเลือกโหมดคอยล์ 2 / องศาข้อเหวี่ยง (0x2005: 0 = 1 สูบ, 180/270/285/360 = 2 สูบ, 720 = Ret1/Cut2) ---
     lv_obj_t *lbl_phase = lv_label_create(left_panel);
     lv_label_set_text(lbl_phase, "Coil2");
     lv_obj_set_style_text_color(lbl_phase, lv_color_white(), 0);
-    lv_obj_align(lbl_phase, LV_ALIGN_TOP_LEFT, 8, 251);
+    lv_obj_align(lbl_phase, LV_ALIGN_TOP_LEFT, 4, 251);
 
     dd_phase = lv_dropdown_create(left_panel);
     lv_dropdown_set_options_static(dd_phase, PHASE_OPT_LABELS);
     lv_dropdown_set_selected(dd_phase, 0);
-    lv_obj_set_size(dd_phase, 128, 34);
-    lv_obj_align(dd_phase, LV_ALIGN_TOP_RIGHT, -4, 242);
+    lv_obj_set_size(dd_phase, 124, 34);
+    lv_obj_align(dd_phase, LV_ALIGN_TOP_RIGHT, -2, 242);
 
     // --- แสดงแถวตารางจูนที่กำลังใช้งานอยู่ตามรอบเครื่อง ---
     label_active_bin = lv_label_create(left_panel);
-    lv_obj_set_width(label_active_bin, 200);
+    lv_obj_set_width(label_active_bin, 190);
     lv_label_set_long_mode(label_active_bin, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(label_active_bin, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(label_active_bin, lv_color_hex(0x888888), 0);
@@ -1010,24 +1079,24 @@ void build_ui()
     lv_obj_align(label_active_bin, LV_ALIGN_TOP_MID, 0, 282);
 
     btn_scan = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_scan, 92, 46);
-    lv_obj_align(btn_scan, LV_ALIGN_BOTTOM_LEFT, 4, -102);
+    lv_obj_set_size(btn_scan, 88, 46);
+    lv_obj_align(btn_scan, LV_ALIGN_BOTTOM_LEFT, 2, -102);
     lv_obj_add_event_cb(btn_scan, btn_scan_event_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *lbl_scan = lv_label_create(btn_scan);
     lv_label_set_text(lbl_scan, "SCAN BT");
     lv_obj_center(lbl_scan);
 
     btn_bt_name = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_bt_name, 92, 46);
+    lv_obj_set_size(btn_bt_name, 88, 46);
     lv_obj_set_style_bg_color(btn_bt_name, lv_color_hex(0x1E6FA8), 0);
-    lv_obj_align(btn_bt_name, LV_ALIGN_BOTTOM_RIGHT, -4, -102);
+    lv_obj_align(btn_bt_name, LV_ALIGN_BOTTOM_RIGHT, -2, -102);
     lv_obj_add_event_cb(btn_bt_name, btn_bt_name_open_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *lbl_bt_name_btn = lv_label_create(btn_bt_name);
     lv_label_set_text(lbl_bt_name_btn, "BT NAME");
     lv_obj_center(lbl_bt_name_btn);
 
     btn_load = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_load, 190, 46);
+    lv_obj_set_size(btn_load, 182, 46);
     lv_obj_align(btn_load, LV_ALIGN_BOTTOM_MID, 0, -51);
     lv_obj_add_event_cb(btn_load, btn_load_event_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *lbl_load = lv_label_create(btn_load);
@@ -1035,7 +1104,7 @@ void build_ui()
     lv_obj_center(lbl_load);
 
     btn_save = lv_btn_create(left_panel);
-    lv_obj_set_size(btn_save, 190, 46);
+    lv_obj_set_size(btn_save, 182, 46);
     lv_obj_set_style_bg_color(btn_save, lv_color_hex(0xCC0000), 0);
     lv_obj_align(btn_save, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_add_event_cb(btn_save, btn_save_event_cb, LV_EVENT_CLICKED, NULL);
@@ -1043,9 +1112,9 @@ void build_ui()
     lv_label_set_text(lbl_save, "SAVE TUNE");
     lv_obj_center(lbl_save);
 
-    // --- แผงขวา: ตารางจูน 16 แถว แบ่ง 2 คอลัมน์ (8 + 8) ---
+    // --- แผงขวา: ตารางจูน 16 แถว (RPM / Deg / ms / Vref) แบ่ง 2 คอลัมน์ (8 + 8) ---
     right_panel = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(right_panel, 570, 470);
+    lv_obj_set_size(right_panel, 580, 470);
     lv_obj_align(right_panel, LV_ALIGN_TOP_RIGHT, -5, 5);
     lv_obj_set_style_pad_all(right_panel, 4, 0);
     lv_obj_set_style_bg_color(right_panel, lv_color_hex(0x111111), 0);
@@ -1054,29 +1123,32 @@ void build_ui()
 
     for (int g = 0; g < 2; g++)
     {
-        int x0 = g * 280;
+        int x0 = g * 285;
 
         lv_obj_t *h1 = lv_label_create(right_panel);
         lv_label_set_text(h1, "RPM");
-        lv_obj_align(h1, LV_ALIGN_TOP_LEFT, x0 + 40, 4);
+        lv_obj_align(h1, LV_ALIGN_TOP_LEFT, x0 + 32, 4);
         lv_obj_t *h2 = lv_label_create(right_panel);
-        lv_label_set_text(h2, "Degree");
-        lv_obj_align(h2, LV_ALIGN_TOP_LEFT, x0 + 122, 4);
+        lv_label_set_text(h2, "Deg");
+        lv_obj_align(h2, LV_ALIGN_TOP_LEFT, x0 + 100, 4);
         lv_obj_t *h3 = lv_label_create(right_panel);
         lv_label_set_text(h3, "ms");
-        lv_obj_align(h3, LV_ALIGN_TOP_LEFT, x0 + 218, 4);
+        lv_obj_align(h3, LV_ALIGN_TOP_LEFT, x0 + 165, 4);
+        lv_obj_t *h4 = lv_label_create(right_panel);
+        lv_label_set_text(h4, "Vref");
+        lv_obj_align(h4, LV_ALIGN_TOP_LEFT, x0 + 224, 4);
     }
 
     for (int i = 0; i < BINS; i++)
     {
-        int x0 = (i / 8) * 280;
+        int x0 = (i / 8) * 285;
         int y = 28 + (i % 8) * 52;
         char t[16];
 
         // แถบพื้นหลังไฮไลต์แถวที่กำลังใช้งาน (อยู่ชั้นล่างสุด ไม่บังการกดช่องกรอก)
         row_bg[i] = lv_obj_create(right_panel);
         lv_obj_remove_style_all(row_bg[i]);
-        lv_obj_set_size(row_bg[i], 272, 48);
+        lv_obj_set_size(row_bg[i], 280, 48);
         lv_obj_align(row_bg[i], LV_ALIGN_TOP_LEFT, x0, y - 2);
         lv_obj_set_style_radius(row_bg[i], 6, 0);
         lv_obj_set_style_bg_opa(row_bg[i], LV_OPA_TRANSP, 0);
@@ -1087,12 +1159,12 @@ void build_ui()
         lbl_arrow[i] = lv_label_create(right_panel);
         lv_label_set_text(lbl_arrow[i], LV_SYMBOL_PLAY);
         lv_obj_set_style_text_color(lbl_arrow[i], lv_color_hex(0xFFDD00), 0);
-        lv_obj_align(lbl_arrow[i], LV_ALIGN_TOP_LEFT, x0 + 4, y + 14);
+        lv_obj_align(lbl_arrow[i], LV_ALIGN_TOP_LEFT, x0 + 2, y + 14);
         lv_obj_add_flag(lbl_arrow[i], LV_OBJ_FLAG_HIDDEN);
 
         ta_rpm[i] = lv_textarea_create(right_panel);
-        lv_obj_set_size(ta_rpm[i], 82, 44);
-        lv_obj_align(ta_rpm[i], LV_ALIGN_TOP_LEFT, x0 + 18, y);
+        lv_obj_set_size(ta_rpm[i], 66, 44);
+        lv_obj_align(ta_rpm[i], LV_ALIGN_TOP_LEFT, x0 + 15, y);
         lv_textarea_set_one_line(ta_rpm[i], true);
         lv_textarea_set_accepted_chars(ta_rpm[i], "0123456789");
         lv_textarea_set_max_length(ta_rpm[i], 5);
@@ -1100,27 +1172,47 @@ void build_ui()
         snprintf(t, sizeof(t), "%d", rxRpmBin[i]);
         lv_textarea_set_text(ta_rpm[i], t);
         lv_obj_set_style_text_color(ta_rpm[i], lv_color_black(), 0);
+        lv_obj_set_style_pad_hor(ta_rpm[i], 3, 0);
+        lv_obj_set_style_text_align(ta_rpm[i], LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_add_event_cb(ta_rpm[i], ta_event_cb, LV_EVENT_ALL, NULL);
 
         ta_deg[i] = lv_textarea_create(right_panel);
-        lv_obj_set_size(ta_deg[i], 82, 44);
-        lv_obj_align(ta_deg[i], LV_ALIGN_TOP_LEFT, x0 + 105, y);
+        lv_obj_set_size(ta_deg[i], 62, 44);
+        lv_obj_align(ta_deg[i], LV_ALIGN_TOP_LEFT, x0 + 84, y);
         lv_textarea_set_one_line(ta_deg[i], true);
         lv_textarea_set_accepted_chars(ta_deg[i], "0123456789.");
         lv_textarea_set_max_length(ta_deg[i], 5);
         lv_textarea_set_placeholder_text(ta_deg[i], "-");
         lv_obj_set_style_text_color(ta_deg[i], lv_color_black(), 0);
+        lv_obj_set_style_pad_hor(ta_deg[i], 3, 0);
+        lv_obj_set_style_text_align(ta_deg[i], LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_add_event_cb(ta_deg[i], ta_event_cb, LV_EVENT_ALL, NULL);
 
         ta_pls[i] = lv_textarea_create(right_panel);
-        lv_obj_set_size(ta_pls[i], 74, 44);
-        lv_obj_align(ta_pls[i], LV_ALIGN_TOP_LEFT, x0 + 192, y);
+        lv_obj_set_size(ta_pls[i], 52, 44);
+        lv_obj_align(ta_pls[i], LV_ALIGN_TOP_LEFT, x0 + 149, y);
         lv_textarea_set_one_line(ta_pls[i], true);
         lv_textarea_set_accepted_chars(ta_pls[i], "0123456789");
         lv_textarea_set_max_length(ta_pls[i], 3);
         lv_textarea_set_placeholder_text(ta_pls[i], "-");
         lv_obj_set_style_text_color(ta_pls[i], lv_color_black(), 0);
+        lv_obj_set_style_pad_hor(ta_pls[i], 3, 0);
+        lv_obj_set_style_text_align(ta_pls[i], LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_add_event_cb(ta_pls[i], ta_event_cb, LV_EVENT_ALL, NULL);
+
+        ta_vref[i] = lv_textarea_create(right_panel);
+        lv_obj_set_size(ta_vref[i], 72, 44);
+        lv_obj_align(ta_vref[i], LV_ALIGN_TOP_LEFT, x0 + 204, y);
+        lv_textarea_set_one_line(ta_vref[i], true);
+        lv_textarea_set_accepted_chars(ta_vref[i], "0123456789.");
+        lv_textarea_set_max_length(ta_vref[i], 5);
+        lv_textarea_set_placeholder_text(ta_vref[i], "0.000");
+        snprintf(t, sizeof(t), "%d.%03d", rxVrefBin[i] / 1000, rxVrefBin[i] % 1000);
+        lv_textarea_set_text(ta_vref[i], t);
+        lv_obj_set_style_text_color(ta_vref[i], lv_color_black(), 0);
+        lv_obj_set_style_pad_hor(ta_vref[i], 3, 0);
+        lv_obj_set_style_text_align(ta_vref[i], LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_add_event_cb(ta_vref[i], ta_event_cb, LV_EVENT_ALL, NULL);
     }
 
     kb = lv_keyboard_create(lv_scr_act());
@@ -1689,21 +1781,25 @@ void loop()
         if (op == OP_LOAD_PLS)
         {
             fillPlsUI();
-            op = OP_LOAD_SENS;
+            op = OP_LOAD_VREF;
             opStartMs = now;
-            sendRead(ADDR_SENS, 1);
+            sendRead(ADDR_VREF_BIN, BINS);
+        }
+    }
+    if (evVrefBinRead)
+    {
+        evVrefBinRead = false;
+        if (op == OP_LOAD_VREF)
+        {
+            fillVrefBinUI();
+            op = OP_LOAD_PULSE;
+            opStartMs = now;
+            sendRead(ADDR_PULSE, 1);
         }
     }
     if (evSensRead)
     {
         evSensRead = false;
-        if (op == OP_LOAD_SENS)
-        {
-            fillSensUI();
-            op = OP_LOAD_PULSE;
-            opStartMs = now;
-            sendRead(ADDR_PULSE, 1);
-        }
     }
     if (evPulseRead)
     {
@@ -1753,22 +1849,26 @@ void loop()
         evPlsAck = false;
         if (op == OP_SAVE_PLS)
         {
-            op = OP_SAVE_SENS;
+            op = OP_SAVE_VREF;
             opStartMs = now;
-            sendWrite(ADDR_SENS, &saveSens, 1);
+            sendWrite(ADDR_VREF_BIN, saveVrefBin, BINS);
+        }
+    }
+    if (evVrefBinAck)
+    {
+        evVrefBinAck = false;
+        if (op == OP_SAVE_VREF)
+        {
+            memcpy(rxVrefBin, saveVrefBin, sizeof(rxVrefBin));
+            fillVrefBinUI();
+            op = OP_SAVE_PULSE;
+            opStartMs = now;
+            sendWrite(ADDR_PULSE, &savePulse, 1);
         }
     }
     if (evSensAck)
     {
         evSensAck = false;
-        if (op == OP_SAVE_SENS)
-        {
-            rxSens = saveSens;
-            fillSensUI();
-            op = OP_SAVE_PULSE;
-            opStartMs = now;
-            sendWrite(ADDR_PULSE, &savePulse, 1);
-        }
     }
     if (evPulseAck)
     {
