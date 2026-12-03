@@ -246,15 +246,16 @@ static int rxDeg[BINS];
 static int rxPls[BINS];
 static int rxSens = 1650;
 static int rxPulse = 50; // ความกว้างพัลส์ขั้นต่ำเซนเซอร์เกียร์ (0x2006): 0-20000 us
-static int rxPhase = 0; // องศาห่างคอยล์ 2 (0x2005): 0 = 1 สูบ/ปิด PC7, 180/270/285/360 = 2 สูบ
-static const int PHASE_OPTS[] = {0, 180, 270, 285, 360};
+static int rxPhase = 0; // โหมดคอยล์ 2 (0x2005): 0 = 1 สูบ/ปิด PC7, 180/270/285/360 = 2 สูบ retard, 720 = retard คอยล์ 1 + cut คอยล์ 2
+static const int PHASE_OPTS[] = {0, 180, 270, 285, 360, 720};
 static const int PHASE_OPT_COUNT = (int)(sizeof(PHASE_OPTS) / sizeof(PHASE_OPTS[0]));
 static const char *PHASE_OPT_LABELS =
     "1 Cyl (0)\n"
     "2C 180 deg\n"
     "2C 270 deg\n"
     "2C 285 deg\n"
-    "2C 360 deg";
+    "2C 360 deg\n"
+    "Ret1 / Cut2";
 volatile bool evRpmBinRead = false;
 volatile bool evDegRead = false;
 volatile bool evPlsRead = false;
@@ -641,10 +642,16 @@ static void dev_item_cb(lv_event_t *e)
     uiSelectReq = true;
 }
 
-// เลือกแถวตารางจูนตามรอบเครื่อง (ตรรกะเดียวกับ tuneFind() ใน GD32 เป๊ะๆ โดยอ้างอิงจาก rxRpmBin[])
+// เลือกแถวตารางจูนตามรอบเครื่อง (ตรรกะเดียวกับ tuneMinRpm()/tuneFind() ใน GD32 เป๊ะๆ โดยอ้างอิงจาก rxRpmBin[])
 static int findActiveBin(int rpm)
 {
-    if (rpm <= 0)
+    int minRpm = rxRpmBin[0];
+    for (int i = 1; i < BINS; i++)
+    {
+        if (rxRpmBin[i] < minRpm)
+            minRpm = rxRpmBin[i];
+    }
+    if (rpm <= 0 || rpm < minRpm)
         return -1;
     for (int i = 0; i + 1 < BINS; i++)
     {
