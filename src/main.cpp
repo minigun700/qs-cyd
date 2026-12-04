@@ -213,10 +213,10 @@ volatile int selIdx = -1;
 #define BINS 16
 #define MB_ID 0x01
 #define ADDR_RPM 0x2002
-#define ADDR_SENS 0x2004
-#define ADDR_PHASE 0x2005
-#define ADDR_PULSE 0x2006
-#define ADDR_BT_NAME 0x2010
+#define ADDR_SENS 0x9000
+#define ADDR_PHASE 0x9001
+#define ADDR_PULSE 0x9002
+#define ADDR_BT_NAME 0x9010
 #define ADDR_RPM_BIN 0x3000
 #define ADDR_DEG 0x4000
 #define ADDR_PLS 0x5000
@@ -248,8 +248,8 @@ static int rxPls[BINS];
 static int rxVrefBin[BINS] = {1650, 1650, 1650, 1650, 1650, 1650, 1650, 1650,
                               1650, 1650, 1650, 1650, 1650, 1650, 1650, 1650};
 static int rxSens = 1650;
-static int rxPulse = 50; // ความกว้างพัลส์ขั้นต่ำเซนเซอร์เกียร์ (0x2006): 0-20000 us
-static int rxPhase = 0; // โหมดคอยล์ 2 (0x2005): 0 = 1 สูบ/ปิด PC7, 180/270/285/360 = 2 สูบ retard, 720 = retard คอยล์ 1 + cut คอยล์ 2
+static int rxPulse = 50; // ความกว้างพัลส์ขั้นต่ำเซนเซอร์เกียร์ (0x9002): 0-20000 us
+static int rxPhase = 180; // โหมดคอยล์ 2 (0x9001): 0 = 1 สูบ/ปิด PC7, 180/270/285/360 = 2 สูบ retard, 720 = retard คอยล์ 1 + cut คอยล์ 2
 static const int PHASE_OPTS[] = {0, 180, 270, 285, 360, 720};
 static const int PHASE_OPT_COUNT = (int)(sizeof(PHASE_OPTS) / sizeof(PHASE_OPTS[0]));
 static const char *PHASE_OPT_LABELS =
@@ -300,7 +300,7 @@ static int savePls[BINS];
 static int saveVrefBin[BINS];
 static int saveSens = 1650;
 static int savePulse = 50;
-static int savePhase = 0;
+static int savePhase = 180;
 static int saveBtNameRegs[BT_NAME_MAX_LEN / 2];
 static uint8_t btNameRegQty = 0;
 static char pendingBtName[BT_NAME_MAX_LEN + 1] = "";
@@ -1038,7 +1038,7 @@ void build_ui()
     lv_obj_set_style_text_align(ta_sens, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_add_event_cb(ta_sens, ta_event_cb, LV_EVENT_ALL, NULL);
 
-    // --- ช่องปรับความกว้างพัลส์ขั้นต่ำเซนเซอร์เกียร์ Pulse (us) (0x2006: 0-20000 us) ---
+    // --- ช่องปรับความกว้างพัลส์ขั้นต่ำเซนเซอร์เกียร์ Pulse (us) (0x9002: 0-20000 us) ---
     lv_obj_t *lbl_pulse = lv_label_create(left_panel);
     lv_label_set_text(lbl_pulse, "Pulse(us)");
     lv_obj_set_style_text_color(lbl_pulse, lv_color_white(), 0);
@@ -1057,7 +1057,7 @@ void build_ui()
     lv_obj_set_style_text_align(ta_pulse, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_add_event_cb(ta_pulse, ta_event_cb, LV_EVENT_ALL, NULL);
 
-    // --- ตัวเลือกโหมดคอยล์ 2 / องศาข้อเหวี่ยง (0x2005: 0 = 1 สูบ, 180/270/285/360 = 2 สูบ, 720 = Ret1/Cut2) ---
+    // --- ตัวเลือกโหมดคอยล์ 2 / องศาข้อเหวี่ยง (0x9001: 0 = 1 สูบ, 180/270/285/360 = 2 สูบ, 720 = Ret1/Cut2) ---
     lv_obj_t *lbl_phase = lv_label_create(left_panel);
     lv_label_set_text(lbl_phase, "Coil2");
     lv_obj_set_style_text_color(lbl_phase, lv_color_white(), 0);
@@ -1065,7 +1065,7 @@ void build_ui()
 
     dd_phase = lv_dropdown_create(left_panel);
     lv_dropdown_set_options_static(dd_phase, PHASE_OPT_LABELS);
-    lv_dropdown_set_selected(dd_phase, 0);
+    lv_dropdown_set_selected(dd_phase, 1);
     lv_obj_set_size(dd_phase, 124, 34);
     lv_obj_align(dd_phase, LV_ALIGN_TOP_RIGHT, -2, 242);
 
